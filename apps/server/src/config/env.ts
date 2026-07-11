@@ -15,7 +15,7 @@ const EnvSchema = z.object({
   AI_API_KEY: z.string().trim().optional(),
   // Default model id matches whichever SDK is currently wired into llm.provider.ts — update
   // this alongside that file if you swap in a different vendor's adapter.
-  AI_MODEL: z.string().default('claude-haiku-4-5-20251001'),
+  AI_MODEL: z.string().default('gemini-2.5-flash'),
 
   MAX_FILE_SIZE_MB: z.coerce.number().positive().default(10),
   MAX_ROWS: z.coerce.number().int().positive().default(20000),

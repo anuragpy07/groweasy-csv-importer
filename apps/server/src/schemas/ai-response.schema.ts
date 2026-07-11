@@ -2,10 +2,9 @@ import { z } from 'zod';
 
 /**
  * The exact wire shape we ask the AI provider to produce for one CSV row (see
- * `ai/prompts/system-prompt.ts` and `ai/providers/llm.provider.ts`, which derives the tool's
- * `input_schema` from this same schema via `zod-to-json-schema`). Kept transform-free so it
- * converts cleanly to JSON Schema — cosmetic cleanup (trimming, empty string → null) happens
- * afterwards in `sanitizeDraft`, not here.
+ * `ai/prompts/system-prompt.ts` for the semantic rules and `ai/providers/llm.provider.ts` for the
+ * function-declaration schema the model is forced to call). Kept transform-free — cosmetic
+ * cleanup (trimming, empty string → null) happens afterwards in `sanitizeDraft`, not here.
  */
 export const AiCrmDraftSchema = z.object({
   rowIndex: z.number().int().nonnegative().describe('Index of this row within the current batch (0-based).'),
