@@ -374,7 +374,7 @@ Liveness check: `{ "status": "ok", "aiProvider": "live" | "mock", "uptimeSeconds
 pnpm test
 ```
 
-- **Backend (61 tests):** CSV parser edge cases (BOM, quoted commas, embedded newlines,
+- **Backend (66 tests):** CSV parser edge cases (BOM, quoted commas, embedded newlines,
   malformed/empty files, row caps), phone/date normalization (including a regression test for
   an AI-hallucinated, unparseable `created_at` correctly becoming `null` rather than shipping
   raw garbage), retry backoff (fake timers), the bounded concurrency pool, AI-response schema
