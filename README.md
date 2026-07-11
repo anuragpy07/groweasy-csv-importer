@@ -15,8 +15,11 @@ organized around that goal first, and around clean, production-shaped engineerin
 
 ## Live links
 
-- **App:** _add your deployed frontend URL here before submitting_
-- **API:** _add your deployed backend URL here before submitting_
+- **App:** https://groweasy-csv-importer-web-omega.vercel.app
+- **API:** https://groweasy-server.onrender.com (health check: [`/health`](https://groweasy-server.onrender.com/health))
+
+The backend is on Render's free tier, so the first request after a period of inactivity may take
+up to ~50s while the instance spins back up — this is a free-tier cold start, not a bug.
 
 ## Table of contents
 
@@ -402,24 +405,33 @@ pnpm test
 
 ## Deployment
 
-### Backend → Railway (or Render/Fly/any Docker host)
+The live links above are deployed exactly this way: backend on Render, frontend on Vercel.
+
+### Backend → Render (or Railway/Fly/any Docker host)
 
 ```bash
 docker build -f apps/server/Dockerfile -t groweasy-server .
 docker run -p 4000:4000 --env-file apps/server/.env groweasy-server
 ```
 
-`apps/server/railway.json` points Railway at the Dockerfile directly. Set the environment
-variables from the table above in the Railway project settings — at minimum `AI_API_KEY` and
-`CORS_ORIGIN` pointing at your deployed frontend URL, and **`TRUST_PROXY=1`** (Railway/Render/
-Fly all put exactly one reverse proxy in front of your container; without this, rate limiting
-keys on the proxy's IP instead of each real client's).
+`apps/server/railway.json` points Railway at the Dockerfile directly; on Render, create a
+**Web Service** from this repo with **Environment: Docker** and **Dockerfile Path:
+`apps/server/Dockerfile`** (repo root as the Docker build context — leave "Root Directory"
+blank). Set the environment variables from the table above in the service settings — at
+minimum `AI_API_KEY` and `CORS_ORIGIN` pointing at your deployed frontend URL, and
+**`TRUST_PROXY=1`** (Render/Railway/Fly all put exactly one reverse proxy in front of your
+container; without this, rate limiting keys on the proxy's IP instead of each real client's).
 
 ### Frontend → Vercel
 
-Import the repo, set **Root Directory** to `apps/web` (Vercel's monorepo support handles the
-pnpm workspace install automatically), and set `NEXT_PUBLIC_API_URL` to your deployed backend
-URL.
+Import the repo and set **Root Directory** to `apps/web`. `apps/web/vercel.json` overrides
+Vercel's default build command to `cd ../.. && pnpm --filter @groweasy/shared build && pnpm
+--filter web build` — this is required, not optional: `@groweasy/shared`'s package.json points
+at its compiled `./dist/index.js`, and Vercel's default `next build` never triggers that
+package's own `tsc` build on its own, so the deploy fails with `Module not found: Can't resolve
+'@groweasy/shared'` without it. (The Docker builds already got this right via explicit build
+ordering in each Dockerfile; this brings Vercel's build command in line with the same sequence.)
+Set `NEXT_PUBLIC_API_URL` to your deployed backend URL under Production and Preview.
 
 ### Everything locally via Docker Compose
 
