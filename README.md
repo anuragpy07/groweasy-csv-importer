@@ -104,12 +104,10 @@ that imports a concrete LLM SDK — swapping to a different vendor means rewriti
 behind the same interface, nothing else changes.
 
 **A shared `packages/shared`.** The CRM field list, the two enums (`crm_status`,
-`data_source`), and the API/SSE contracts are defined once and imported by both apps. The AI
-provider's function-declaration schema is built from `CRM_FIELD_ORDER` — the same shared list
-that drives the results table's columns and the CSV export header — and the response is
-independently validated against the same `AiExtractionResponseSchema` used for the mock
-provider, so the contract we declare to the model and the contract we enforce afterwards can
-never drift apart.
+`data_source`), and the API/SSE contracts are defined once and imported by both apps. The
+backend also derives the AI provider's tool JSON Schema from the *same* Zod schema it
+validates responses against (via `zod-to-json-schema`), so the contract we declare to the
+model and the contract we enforce afterwards can never drift apart.
 
 **Defense in depth against the model.** The prompt instructs the model on the skip rule and the
 enum constraints, but the server never trusts that blindly: every AI-returned record is
@@ -173,12 +171,11 @@ This is the part the brief weighs most heavily, so it gets a real prompt, not a 
   gives an explicit priority order (day-value-over-12 forces DD/MM; otherwise default to
   DD/MM since GrowEasy's leads skew Indian real-estate exports; fall back to null over guessing
   wrong).
-- **Built once, reused everywhere.** The system prompt (rules + all few-shot examples, several
-  thousand tokens) and the function-declaration schema are byte-identical on every batch call and
-  are built once at module load, not re-serialized per request. Several providers (including
-  Anthropic's `cache_control` breakpoints) can additionally cache this static prefix
-  server-side across calls to cut latency/cost on multi-batch imports — worth wiring up if a
-  future adapter swap targets one of those providers specifically.
+- **Prompt caching.** The system prompt (rules + all few-shot examples, several thousand
+  tokens) and the tool schema are byte-identical on every batch call, so both are marked with
+  an `ephemeral` cache breakpoint (`cache_control`) — repeated batches within an import, and
+  across imports inside the cache TTL, skip re-processing that static prefix, cutting both
+  latency and cost on any multi-batch import.
 
 ## Security & production hardening
 
@@ -243,7 +240,7 @@ groweasy-csv-importer/
 | Data table | TanStack Table + TanStack Virtual (virtualized, sticky-header, scrollable) |
 | Backend | Node.js, Express, TypeScript (strict, ESM) |
 | CSV parsing | `csv-parse` (server, streaming), PapaParse (client, preview-only) |
-| AI | Provider-agnostic `AIProvider` interface (forced function-calling, temperature 0); currently wired to `@google/genai` (Gemini) behind that interface, swappable for OpenAI/Anthropic/Groq/OpenRouter/Ollama by replacing one adapter file |
+| AI | Provider-agnostic `AIProvider` interface (tool-use, forced JSON, temperature 0); currently wired to `@anthropic-ai/sdk` behind that interface, swappable for OpenAI/Gemini/Groq/OpenRouter/Ollama by replacing one adapter file |
 | Validation | Zod everywhere — env vars, AI responses, API contracts |
 | Testing | Vitest (+ Supertest for API integration tests, + React Testing Library for components) |
 | Tooling | pnpm workspaces, ESLint (flat config) + Prettier, Docker |
@@ -311,7 +308,7 @@ pnpm typecheck        # tsc --noEmit across all workspaces
 | `CORS_ORIGIN` | `http://localhost:3000` | Comma-separated list of allowed frontend origins |
 | `AI_PROVIDER` | `live` | `live` or `mock`. Falls back to `mock` automatically if `live` is set but no API key is present |
 | `AI_API_KEY` | _(none)_ | Required for real AI extraction |
-| `AI_MODEL` | `gemini-2.5-flash` | Any model id supported by the SDK wired into `ai/providers/llm.provider.ts` and that supports function-calling |
+| `AI_MODEL` | `claude-haiku-4-5-20251001` | Any model id supported by the SDK wired into `ai/providers/llm.provider.ts` and that supports tool-use/function-calling |
 | `MAX_FILE_SIZE_MB` | `10` | Upload size cap |
 | `MAX_ROWS` | `20000` | Row count cap (parser aborts early past this) |
 | `BATCH_SIZE` | `25` | Rows sent to the AI per request |

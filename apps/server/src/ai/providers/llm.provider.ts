@@ -1,10 +1,10 @@
 // This is the ONLY file in the application allowed to import a concrete LLM SDK. Every other
 // module (services, controllers, tests) depends solely on the `AIProvider` interface, so
-// swapping the underlying model vendor — OpenAI, Anthropic, Groq, OpenRouter, Ollama, or anything
+// swapping the underlying model vendor — OpenAI, Gemini, Groq, OpenRouter, Ollama, or anything
 // else — means writing one new file that implements that interface and pointing
 // `provider-factory.ts` at it. Nothing else in the codebase changes.
-import { ApiError, FunctionCallingConfigMode, GoogleGenAI, Type, type FunctionDeclaration, type Schema } from '@google/genai';
-import { CRM_FIELD_ORDER } from '@groweasy/shared';
+import LLMSdk from '@anthropic-ai/sdk';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 import { env } from '../../config/env.js';
 import { AIProviderError, MalformedAIResponseError } from '../../errors/app-errors.js';
 import { AiExtractionResponseSchema, type AiExtractionResponse } from '../../schemas/ai-response.schema.js';
@@ -12,45 +12,30 @@ import { buildSystemPrompt } from '../prompts/system-prompt.js';
 import { renderCsvBlock } from '../prompts/render-csv-rows.util.js';
 import type { AIProvider, AiExtractionInput } from './ai-provider.interface.js';
 
-/** HTTP status codes where retrying with the exact same request can never succeed. */
+/** Status codes where retrying with the exact same request can never succeed. */
 const NON_RETRYABLE_STATUSES = new Set([400, 401, 403, 404, 422]);
 
-const FUNCTION_NAME = 'emit_crm_records';
+const TOOL_NAME = 'emit_crm_records';
 
 /**
- * Every CRM draft field (besides `rowIndex`) is a nullable string — see `AiCrmDraftSchema`.
- * Derived from `CRM_FIELD_ORDER` (the shared package's single source of truth for the CRM
- * field list) rather than hand-duplicated, so adding/renaming a CRM field never requires a
- * second edit here to stay in sync.
+ * The tool's `input_schema` is derived from the exact same Zod schema used to validate the
+ * response (`AiExtractionResponseSchema`), so the contract we declare to the model and the
+ * contract we enforce afterwards can never drift apart.
  */
-const RECORD_SCHEMA: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    rowIndex: {
-      type: Type.INTEGER,
-      description: 'Index of this row within the current batch (0-based).',
-    },
-    ...Object.fromEntries(CRM_FIELD_ORDER.map((field) => [field, { type: Type.STRING, nullable: true }])),
-  },
-  required: ['rowIndex', ...CRM_FIELD_ORDER],
-};
-
-const FUNCTION_DECLARATION: FunctionDeclaration = {
-  name: FUNCTION_NAME,
-  description:
-    'Emit the CRM-mapped records and skipped row indexes for this batch of CSV rows. Must be called exactly once with every row accounted for.',
-  parameters: {
-    type: Type.OBJECT,
-    properties: {
-      records: { type: Type.ARRAY, items: RECORD_SCHEMA },
-      skippedRowIndexes: { type: Type.ARRAY, items: { type: Type.INTEGER } },
-    },
-    required: ['records', 'skippedRowIndexes'],
-  },
-};
+const TOOL_INPUT_SCHEMA = (() => {
+  const schema = zodToJsonSchema(AiExtractionResponseSchema, { target: 'jsonSchema7', $refStrategy: 'none' }) as Record<
+    string,
+    unknown
+  >;
+  delete schema['$schema'];
+  return schema;
+})();
 
 // The system prompt (including every few-shot example) is identical on every single batch
-// call, so it's built once at module load instead of re-serialized per request.
+// call — built once at module load instead of re-serialized per request, and marked as an
+// `ephemeral` prompt-cache breakpoint below so repeated batches within an import (and across
+// imports, within the provider's cache TTL) skip re-processing several thousand tokens of
+// static instructions, cutting both latency and cost on multi-batch imports.
 const SYSTEM_PROMPT = buildSystemPrompt();
 
 function estimateMaxTokens(rowCount: number): number {
@@ -65,42 +50,53 @@ function renderBatchMessage(input: AiExtractionInput): string {
 
 /** Classifies whether retrying the exact same request could plausibly succeed. */
 function isRetryableApiError(error: unknown): boolean {
-  if (!(error instanceof ApiError)) return true;
-  return !NON_RETRYABLE_STATUSES.has(error.status);
+  if (!(error instanceof LLMSdk.APIError)) return true;
+  const status = error.status;
+  if (status === undefined) return true;
+  return !NON_RETRYABLE_STATUSES.has(status);
 }
 
 /**
- * Live, network-backed `AIProvider` implementation. Uses forced function-calling (a mechanism
- * supported, with varying APIs, by every modern instruction-following LLM) to guarantee
- * structured JSON output rather than parsing free-text — the specific request/response shape
- * below is the one concrete SDK detail that differs per vendor, which is exactly why it's
+ * Live, network-backed `AIProvider` implementation. Uses tool-use / forced-function-calling
+ * (a mechanism supported, with varying APIs, by every modern instruction-following LLM) to
+ * guarantee structured JSON output rather than parsing free-text — the specific request/response
+ * shape below is the one concrete SDK detail that differs per vendor, which is exactly why it's
  * isolated in this single adapter file behind the vendor-neutral `AIProvider` interface.
  */
 export class LLMProvider implements AIProvider {
   readonly name = 'live';
-  private readonly client: GoogleGenAI;
+  private readonly client: LLMSdk;
 
   constructor(apiKey: string) {
-    this.client = new GoogleGenAI({ apiKey });
+    this.client = new LLMSdk({ apiKey, timeout: env.AI_REQUEST_TIMEOUT_MS });
   }
 
   async extractBatch(input: AiExtractionInput, signal?: AbortSignal): Promise<AiExtractionResponse> {
     let response;
     try {
-      response = await this.client.models.generateContent({
-        model: env.AI_MODEL,
-        contents: renderBatchMessage(input),
-        config: {
-          systemInstruction: SYSTEM_PROMPT,
+      response = await this.client.messages.create(
+        {
+          model: env.AI_MODEL,
+          max_tokens: estimateMaxTokens(input.rows.length),
           temperature: 0,
-          maxOutputTokens: estimateMaxTokens(input.rows.length),
-          tools: [{ functionDeclarations: [FUNCTION_DECLARATION] }],
-          toolConfig: {
-            functionCallingConfig: { mode: FunctionCallingConfigMode.ANY, allowedFunctionNames: [FUNCTION_NAME] },
-          },
-          abortSignal: signal,
+          // Both the tool definition and the system prompt are byte-identical on every
+          // call, so each is marked as a prompt-cache breakpoint (see the SYSTEM_PROMPT
+          // comment above).
+          system: [{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
+          tools: [
+            {
+              name: TOOL_NAME,
+              description:
+                'Emit the CRM-mapped records and skipped row indexes for this batch of CSV rows. Must be called exactly once with every row accounted for.',
+              input_schema: TOOL_INPUT_SCHEMA as LLMSdk.Tool.InputSchema,
+              cache_control: { type: 'ephemeral' },
+            },
+          ],
+          tool_choice: { type: 'tool', name: TOOL_NAME },
+          messages: [{ role: 'user', content: renderBatchMessage(input) }],
         },
-      });
+        { signal },
+      );
     } catch (error) {
       throw new AIProviderError(
         'The AI provider request failed.',
@@ -109,12 +105,15 @@ export class LLMProvider implements AIProvider {
       );
     }
 
-    const functionCall = response.functionCalls?.find((call) => call.name === FUNCTION_NAME);
-    if (!functionCall) {
-      throw new MalformedAIResponseError('AI response did not include the expected function call.');
+    const toolUseBlock = response.content.find(
+      (block): block is LLMSdk.ToolUseBlock => block.type === 'tool_use' && block.name === TOOL_NAME,
+    );
+
+    if (!toolUseBlock) {
+      throw new MalformedAIResponseError('AI response did not include the expected tool call.');
     }
 
-    const parsed = AiExtractionResponseSchema.safeParse(functionCall.args);
+    const parsed = AiExtractionResponseSchema.safeParse(toolUseBlock.input);
     if (!parsed.success) {
       throw new MalformedAIResponseError('AI response failed schema validation.', {
         issues: parsed.error.flatten(),
